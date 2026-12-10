@@ -10,7 +10,7 @@ A native **Noctalia Shell** (v5.7+ Luau) plugin for orchestrating **Hyprland 0.5
 - **Visual Pipeline Manager (`manager`)**: Native Noctalia Material You panel with real application icons, fuzzy `.desktop` app search, sequential and parallel app launch groups, shell scripts, delays, native Hyprland `openwindow` event waits, desktop notifications, Hyprland Lua dispatches, guard conditions (battery/AC, process, time window), session snapshot capture, and health checks.
 - **Launcher Integration (`workflows`)**: Type `/wf <query>` in the Noctalia launcher to fuzzy-search and run any workflow immediately.
 - **Background Runner (`runner`)**: Executes workflows off-UI via Hyprland 0.56+ Lua (`hl.dsp.exec_cmd` / `hl.dsp.*`), supports optional auto-run on startup, and exposes IPC commands.
-- **Zero External Binary Dependencies**: Pure Luau requiring only `hyprctl` on `PATH`. Reads and writes `~/.config/hyprlaunch/config.json` by default.
+- **Zero External Binary Dependencies**: Pure Luau requiring only `hyprctl` on `PATH`. Stores workflows in Noctalia's per-plugin data directory (`noctalia.pluginDataDir()/config.json`) by default.
 
 ## Installation
 
