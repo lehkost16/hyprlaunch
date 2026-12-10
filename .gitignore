@@ -1,19 +1,5 @@
-
-# Added by cargo
-/target
-
-# Nix build files
-result
-
-# Test artifacts and generated files
-**/vm-test/test-results
-**/vm-test/session-data
-**/vm-test/vm-result
-
-# Nix build artifacts
-**/vm-test/.direnv/
-**/vm-test/.envrc
-
-# VM temporary files
-**/vm-test/*.qcow2
-**/vm-test/vm-state-*
+noctalia.d.luau
+target/
+.vscode/
+*.tmp
+.DS_Store
