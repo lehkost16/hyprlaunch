@@ -554,9 +554,11 @@ end)
 function update()
   if not startupTriggered then
     startupTriggered = true
-    if noctalia.getConfig("auto_run_on_startup") == true and not noctalia.state.get("startup_ran") then
+    if not noctalia.state.get("startup_ran") then
       noctalia.state.set("startup_ran", true)
-      startWorkflow(nil)
+      if noctalia.getConfig("auto_run_on_startup") == true then
+        startWorkflow(nil)
+      end
     end
   end
 
