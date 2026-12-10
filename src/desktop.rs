@@ -1,27 +1,25 @@
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+const EXEC_PLACEHOLDERS: &[&str] = &[
+    "%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k",
+];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DesktopEntry {
     pub filename: String,
-    pub file_path: std::path::PathBuf,
+    pub file_path: PathBuf,
     pub name: String,
     pub exec: Vec<String>,
     pub path: Option<String>,
     pub hidden: bool,
     pub terminal: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_wm_class: Option<String>,
 }
 
 pub fn get_desktop_search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    // 1. User applications: $XDG_DATA_HOME/applications or ~/.local/share/applications
     if let Ok(val) = std::env::var("XDG_DATA_HOME") {
         if !val.is_empty() {
             paths.push(Path::new(&val).join("applications"));
@@ -30,12 +28,9 @@ pub fn get_desktop_search_paths() -> Vec<PathBuf> {
         paths.push(Path::new(&home).join(".local/share/applications"));
     }
 
-    // 2. System applications: $XDG_DATA_DIRS/applications or standard dirs
     if let Ok(val) = std::env::var("XDG_DATA_DIRS") {
-        for dir in val.split(':') {
-            if !dir.is_empty() {
-                paths.push(Path::new(dir).join("applications"));
-            }
+        for dir in val.split(':').filter(|d| !d.is_empty()) {
+            paths.push(Path::new(dir).join("applications"));
         }
     } else {
         paths.push(PathBuf::from("/usr/local/share/applications"));
@@ -46,42 +41,33 @@ pub fn get_desktop_search_paths() -> Vec<PathBuf> {
 }
 
 pub fn scan_desktop_entries() -> Vec<DesktopEntry> {
-    let search_paths = get_desktop_search_paths();
     let mut entries = Vec::new();
     let mut seen_filenames = HashSet::new();
 
-    for path in search_paths {
-        if !path.is_dir() {
+    for dir in get_desktop_search_paths() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
             continue;
-        }
-        if let Ok(read_dir) = std::fs::read_dir(path) {
-            for entry in read_dir.flatten() {
-                let file_path = entry.path();
-                if file_path.is_file() {
-                    if let Some(ext) = file_path.extension() {
-                        if ext == "desktop" {
-                            if let Some(filename) = file_path.file_name().and_then(|f| f.to_str()) {
-                                let filename_string = filename.to_string();
-                                if seen_filenames.contains(&filename_string) {
-                                    continue;
-                                }
-                                seen_filenames.insert(filename_string.clone());
-
-                                if let Some(desktop_entry) = parse_desktop_file(&file_path) {
-                                    if !desktop_entry.hidden {
-                                        entries.push(desktop_entry);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        };
+        for entry in read_dir.flatten() {
+            let file_path = entry.path();
+            if file_path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(filename) = file_path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            if !seen_filenames.insert(filename.to_string()) {
+                continue;
+            }
+            if let Some(desktop_entry) = parse_desktop_file(&file_path) {
+                if !desktop_entry.hidden {
+                    entries.push(desktop_entry);
                 }
             }
         }
     }
 
-    // Sort alphabetically by name
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_cached_key(|e| e.name.to_lowercase());
     entries
 }
 
@@ -91,26 +77,22 @@ pub fn find_desktop_file(name: &str) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
 
-    let search_paths = get_desktop_search_paths();
-    let target_filename = if name.ends_with(".desktop") {
+    let target = if name.ends_with(".desktop") {
         name.to_string()
     } else {
-        format!("{}.desktop", name)
+        format!("{name}.desktop")
     };
 
-    for dir in search_paths {
-        let file_path = dir.join(&target_filename);
-        if file_path.is_file() {
-            return Some(file_path);
-        }
-    }
-
-    None
+    get_desktop_search_paths()
+        .into_iter()
+        .map(|dir| dir.join(&target))
+        .find(|file_path| file_path.is_file())
 }
 
 pub fn parse_desktop_file(file_path: &Path) -> Option<DesktopEntry> {
-    let file = File::open(file_path).ok()?;
-    let reader = BufReader::new(file);
+    let content = std::fs::read_to_string(file_path).ok()?;
+    let filename = file_path.file_name()?.to_string_lossy().into_owned();
+
     let mut in_desktop_entry = false;
     let mut name = None;
     let mut exec = None;
@@ -120,60 +102,54 @@ pub fn parse_desktop_file(file_path: &Path) -> Option<DesktopEntry> {
     let mut terminal = false;
     let mut startup_wm_class = None;
 
-    let filename = file_path.file_name()?.to_string_lossy().into_owned();
-
-    for line in reader.lines() {
-        let line = line.ok()?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if trimmed == "[Desktop Entry]" {
+        if line.starts_with('[') && line.ends_with(']') {
+            if line == "[Desktop Entry]" {
                 in_desktop_entry = true;
-            } else {
-                in_desktop_entry = false;
+            } else if in_desktop_entry {
+                // Only [Desktop Entry] holds launch metadata; skip trailing action sections.
+                break;
             }
             continue;
         }
-
-        if in_desktop_entry {
-            if let Some(pos) = trimmed.find('=') {
-                let key = trimmed[..pos].trim();
-                let val = trimmed[pos + 1..].trim();
-
-                if key == "Name" {
-                    name = Some(val.to_string());
-                } else if key == "Exec" {
-                    exec = Some(val.to_string());
-                } else if key == "Path" {
-                    path = Some(val.to_string());
-                } else if key == "NoDisplay" {
-                    no_display = val.to_lowercase() == "true";
-                } else if key == "Hidden" {
-                    hidden = val.to_lowercase() == "true";
-                } else if key == "Terminal" {
-                    terminal = val.to_lowercase() == "true";
-                } else if key == "StartupWMClass" {
-                    startup_wm_class = Some(val.to_string());
-                }
-            }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Name" => name = Some(val.to_string()),
+            "Exec" => exec = Some(val),
+            "Path" if !val.is_empty() => path = Some(val.to_string()),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
+            "StartupWMClass" if !val.is_empty() => startup_wm_class = Some(val.to_string()),
+            _ => {}
         }
     }
 
-    let exec_str = exec?;
-    let exec_args = parse_exec_line(&exec_str)?;
-    let name_str = name.unwrap_or_else(|| {
-        filename.strip_suffix(".desktop").unwrap_or(&filename).to_string()
+    let exec_args = parse_exec_line(exec?)?;
+    let name = name.unwrap_or_else(|| {
+        filename
+            .strip_suffix(".desktop")
+            .unwrap_or(&filename)
+            .to_string()
     });
 
     Some(DesktopEntry {
         filename,
         file_path: file_path.to_path_buf(),
-        name: name_str,
+        name,
         exec: exec_args,
-        path: path.filter(|s| !s.is_empty()),
+        path,
         hidden: no_display || hidden,
         terminal,
         startup_wm_class,
@@ -183,8 +159,8 @@ pub fn parse_desktop_file(file_path: &Path) -> Option<DesktopEntry> {
 pub fn parse_exec_line(cmd_line: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let mut in_double_quote = false;
-    let mut in_single_quote = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
 
     for c in cmd_line.chars() {
@@ -193,34 +169,28 @@ pub fn parse_exec_line(cmd_line: &str) -> Option<Vec<String>> {
             escaped = false;
         } else if c == '\\' {
             escaped = true;
-        } else if c == '"' && !in_single_quote {
-            in_double_quote = !in_double_quote;
-        } else if c == '\'' && !in_double_quote {
-            in_single_quote = !in_single_quote;
-        } else if c.is_whitespace() && !in_double_quote && !in_single_quote {
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+        } else if c == '\'' && !in_double {
+            in_single = !in_single;
+        } else if c.is_whitespace() && !in_double && !in_single {
             if !current.is_empty() {
-                args.push(current.clone());
-                current.clear();
+                if !EXEC_PLACEHOLDERS.contains(&current.as_str()) {
+                    args.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
             }
         } else {
             current.push(c);
         }
     }
-    if !current.is_empty() {
+
+    if !current.is_empty() && !EXEC_PLACEHOLDERS.contains(&current.as_str()) {
         args.push(current);
     }
 
-    let placeholders = ["%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k"];
-    let filtered_args: Vec<String> = args
-        .into_iter()
-        .filter(|arg| !placeholders.contains(&arg.as_str()))
-        .collect();
-
-    if filtered_args.is_empty() {
-        None
-    } else {
-        Some(filtered_args)
-    }
+    (!args.is_empty()).then_some(args)
 }
 
 #[cfg(test)]
@@ -229,39 +199,38 @@ mod tests {
 
     #[test]
     fn test_parse_exec_line() {
-        assert_eq!(
-            parse_exec_line("firefox %u").unwrap(),
-            vec!["firefox".to_string()]
-        );
+        assert_eq!(parse_exec_line("firefox %u").unwrap(), vec!["firefox"]);
         assert_eq!(
             parse_exec_line("steam -tony %U").unwrap(),
-            vec!["steam".to_string(), "-tony".to_string()]
+            vec!["steam", "-tony"]
         );
         assert_eq!(
             parse_exec_line("kitty -e \"tmux new-session\"").unwrap(),
-            vec!["kitty".to_string(), "-e".to_string(), "tmux new-session".to_string()]
+            vec!["kitty", "-e", "tmux new-session"]
         );
         assert_eq!(
             parse_exec_line("cmd \\\"escaped\\\"").unwrap(),
-            vec!["cmd".to_string(), "\"escaped\"".to_string()]
+            vec!["cmd", "\"escaped\""]
         );
     }
 
     #[test]
-    fn test_parse_desktop_file_terminal() {
+    fn test_parse_desktop_file_terminal_and_stops_at_action() {
         use std::io::Write;
-        let dir = Path::new("target");
-        let file_path = dir.join("test_term.desktop");
-        let mut file = File::create(&file_path).unwrap();
+        let file_path = Path::new("target").join("test_term.desktop");
+        let mut file = std::fs::File::create(&file_path).unwrap();
         writeln!(file, "[Desktop Entry]").unwrap();
         writeln!(file, "Name=Test App").unwrap();
         writeln!(file, "Exec=btop").unwrap();
         writeln!(file, "Terminal=true").unwrap();
+        writeln!(file, "[Desktop Action Extra]").unwrap();
+        writeln!(file, "Name=Ignored Action").unwrap();
+        writeln!(file, "Exec=wrong").unwrap();
         drop(file);
 
         let entry = parse_desktop_file(&file_path).unwrap();
         assert_eq!(entry.name, "Test App");
-        assert_eq!(entry.exec, vec!["btop".to_string()]);
+        assert_eq!(entry.exec, vec!["btop"]);
         assert!(entry.terminal);
 
         std::fs::remove_file(file_path).ok();

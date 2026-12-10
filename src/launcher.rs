@@ -1,6 +1,32 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::config::{
+    parse_time_condition, FailurePolicy, StepCondition, StepType, TimeCondition, WorkflowStep,
+};
+use crate::desktop::{find_desktop_file, parse_desktop_file, parse_exec_line, DesktopEntry};
+use crate::health::is_executable_in_path;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const COMMON_TERMINALS: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "ghostty",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+];
 
 static IS_TUI: AtomicBool = AtomicBool::new(false);
+static STATUS_VERSION: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_is_tui(val: bool) {
     IS_TUI.store(val, Ordering::Relaxed);
@@ -10,294 +36,318 @@ pub fn is_tui() -> bool {
     IS_TUI.load(Ordering::Relaxed)
 }
 
-macro_rules! println {
+pub fn status_version() -> u64 {
+    STATUS_VERSION.load(Ordering::Acquire)
+}
+
+fn bump_status_version() {
+    STATUS_VERSION.fetch_add(1, Ordering::Release);
+}
+
+macro_rules! log_info {
     ($($arg:tt)*) => {
-        if !crate::launcher::is_tui() {
+        if !$crate::launcher::is_tui() {
             std::println!($($arg)*);
         }
     };
 }
 
-macro_rules! eprintln {
+macro_rules! log_err {
     ($($arg:tt)*) => {
-        if !crate::launcher::is_tui() {
+        if !$crate::launcher::is_tui() {
             std::eprintln!($($arg)*);
         }
     };
 }
 
-use crate::config::{FailurePolicy, WorkflowStep, StepType, StepCondition};
-use crate::desktop::{find_desktop_file, parse_desktop_file, parse_exec_line, DesktopEntry};
-use std::process::Command;
-use std::thread;
-use std::path::{Path, PathBuf};
-use std::io::{BufRead, BufReader, Read};
-use std::os::unix::net::UnixStream;
+#[derive(Debug, Clone)]
+pub struct CapturedClient {
+    pub class: String,
+    pub initial_class: String,
+    pub workspace: Option<String>,
+    pub workspace_id: i64,
+}
 
-pub fn hyprctl_cmd() -> Command {
-    let mut cmd = Command::new("hyprctl");
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+fn hyprland_instance() -> Option<&'static (String, PathBuf)> {
+    static INSTANCE: OnceLock<Option<(String, PathBuf)>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| {
+            let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
             let hypr_dir = Path::new(&xdg_runtime).join("hypr");
-            if let Ok(entries) = std::fs::read_dir(&hypr_dir) {
-                let mut best_sig: Option<(std::time::SystemTime, String)> = None;
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        let socket_path = path.join(".socket.sock");
-                        if socket_path.exists() {
-                            if let Ok(meta) = std::fs::metadata(&socket_path) {
-                                if let Ok(mtime) = meta.modified() {
-                                    if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
-                                        if best_sig.as_ref().map_or(true, |(best_time, _)| mtime > *best_time) {
-                                            best_sig = Some((mtime, file_name.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+
+            if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+                if !sig.is_empty() {
+                    let dir = hypr_dir.join(&sig);
+                    if dir.is_dir() {
+                        return Some((sig, dir));
                     }
                 }
-                if let Some((_, sig)) = best_sig {
-                    cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+            }
+
+            let entries = std::fs::read_dir(&hypr_dir).ok()?;
+            let mut best: Option<(SystemTime, String, PathBuf)> = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::metadata(path.join(".socket.sock")) else {
+                    continue;
+                };
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                let Some(sig) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(t, _, _)| mtime > *t) {
+                    best = Some((mtime, sig.to_string(), path));
                 }
             }
-        }
-    }
-    cmd
+            best.map(|(_, sig, dir)| (sig, dir))
+        })
+        .as_ref()
+}
+
+pub fn get_socket1_path() -> Option<PathBuf> {
+    let (_, dir) = hyprland_instance()?;
+    let sock = dir.join(".socket.sock");
+    sock.exists().then_some(sock)
 }
 
 pub fn get_socket2_path() -> Option<PathBuf> {
-    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let hypr_dir = Path::new(&xdg_runtime).join("hypr");
-
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
-        let sock = hypr_dir.join(&sig).join(".socket2.sock");
-        if sock.exists() {
-            return Some(sock);
-        }
-    }
-
-    if let Ok(entries) = std::fs::read_dir(&hypr_dir) {
-        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let sock = p.join(".socket2.sock");
-                if sock.exists() {
-                    if let Ok(meta) = std::fs::metadata(&sock) {
-                        if let Ok(mtime) = meta.modified() {
-                            if best.as_ref().map_or(true, |(best_time, _)| mtime > *best_time) {
-                                best = Some((mtime, sock));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((_, sock)) = best {
-            return Some(sock);
-        }
-    }
-
-    None
+    let (_, dir) = hyprland_instance()?;
+    let sock = dir.join(".socket2.sock");
+    sock.exists().then_some(sock)
 }
 
-pub fn is_app_running(entry: &DesktopEntry) -> bool {
-    if entry.exec.is_empty() {
-        return false;
-    }
-
-    let bin = &entry.exec[0];
-    let basename = Path::new(bin)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(bin);
-
-    if basename == "flatpak" && entry.exec.len() > 1 {
-        // For flatpak, look for the app ID in the command line (e.g., flatpak run org.foo.bar)
-        let app_id = entry.exec.iter()
-            .find(|arg| arg.contains('.') && !arg.starts_with('-'))
-            .cloned()
-            .unwrap_or_else(|| entry.exec[entry.exec.len() - 1].clone());
-
-        let status = Command::new("pgrep")
-            .arg("-f")
-            .arg(&app_id)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-
-        return status.map(|s| s.success()).unwrap_or(false);
-    }
-
-    // Default check: pgrep -x <basename>
-    let status = Command::new("pgrep")
-        .arg("-x")
-        .arg(basename)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    status.map(|s| s.success()).unwrap_or(false)
+/// Sends a raw IPC request directly to Hyprland's `.socket.sock` (zero subprocesses).
+fn hypr_ipc(request: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let sock = get_socket1_path().ok_or("Hyprland IPC socket (.socket.sock) not found")?;
+    let mut stream = UnixStream::connect(&sock)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(request.as_bytes())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
 }
 
-fn get_bin_name(exec: &[String]) -> Option<String> {
-    if exec.is_empty() { return None; }
+fn hypr_ipc_json(query: &str) -> Option<serde_json::Value> {
+    let resp = hypr_ipc(query).ok()?;
+    serde_json::from_str(&resp).ok()
+}
+
+fn lua_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds a Hyprland 0.56+/0.57 Lua `hl.dsp.exec_cmd(cmd, rules?)` expression.
+/// Verified against Hyprland 0.57.2's `buildRuleFromTable`: `silent` belongs inside
+/// `workspace = "<ws> silent"`, while focus suppression uses `no_initial_focus = true`.
+fn build_exec_lua(cmd: &str, workspace: Option<&str>, silent: bool) -> String {
+    let escaped_cmd = lua_escape(cmd);
+    match (workspace.map(str::trim).filter(|w| !w.is_empty()), silent) {
+        (Some(ws), true) => format!(
+            "hl.dsp.exec_cmd(\"{escaped_cmd}\", {{ workspace = \"{} silent\", no_initial_focus = true }})",
+            lua_escape(ws)
+        ),
+        (Some(ws), false) => format!(
+            "hl.dsp.exec_cmd(\"{escaped_cmd}\", {{ workspace = \"{}\" }})",
+            lua_escape(ws)
+        ),
+        (None, true) => {
+            format!("hl.dsp.exec_cmd(\"{escaped_cmd}\", {{ no_initial_focus = true }})")
+        }
+        (None, false) => format!("hl.dsp.exec_cmd(\"{escaped_cmd}\")"),
+    }
+}
+
+/// Translates classic Hyprland dispatch shorthand into Hyprland 0.57+ Lua `hl.dsp.*` syntax.
+/// Passes native Lua expressions (`hl.dsp.*` / `hl.dispatch(...)`) through untouched.
+fn translate_to_lua_dispatch(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    let clean = trimmed.strip_prefix("hyprctl dispatch ").unwrap_or(trimmed);
+
+    if clean.starts_with("hl.dsp.") || clean.starts_with("hl.dispatch(") {
+        return clean.to_string();
+    }
+
+    if clean.eq_ignore_ascii_case("killactive") {
+        return "hl.dsp.window.close()".to_string();
+    }
+    if clean.eq_ignore_ascii_case("fullscreen") {
+        return "hl.dsp.window.fullscreen({ action = \"toggle\" })".to_string();
+    }
+    if clean.eq_ignore_ascii_case("togglefloating") {
+        return "hl.dsp.window.float({ action = \"toggle\" })".to_string();
+    }
+    if clean.eq_ignore_ascii_case("reload") {
+        return "hl.dsp.reload_config()".to_string();
+    }
+    if let Some(ws) = clean.strip_prefix("workspace ") {
+        return format!("hl.dsp.focus({{ workspace = \"{}\" }})", lua_escape(ws.trim()));
+    }
+    if let Some(ws) = clean.strip_prefix("movetoworkspacesilent ") {
+        return format!(
+            "hl.dsp.window.move({{ workspace = \"{}\", silent = true }})",
+            lua_escape(ws.trim())
+        );
+    }
+    if let Some(ws) = clean.strip_prefix("movetoworkspace ") {
+        return format!(
+            "hl.dsp.window.move({{ workspace = \"{}\" }})",
+            lua_escape(ws.trim())
+        );
+    }
+    if clean.eq_ignore_ascii_case("togglespecialworkspace") {
+        return "hl.dsp.workspace.toggle_special()".to_string();
+    }
+    if let Some(name) = clean.strip_prefix("togglespecialworkspace ") {
+        let name = name.trim();
+        if name.is_empty() {
+            return "hl.dsp.workspace.toggle_special()".to_string();
+        }
+        return format!("hl.dsp.workspace.toggle_special(\"{}\")", lua_escape(name));
+    }
+    if let Some(arg) = clean.strip_prefix("exec ") {
+        return format!("hl.dsp.exec_cmd(\"{}\")", lua_escape(arg.trim()));
+    }
+
+    clean.to_string()
+}
+
+fn ipc_succeeded(resp: &str) -> bool {
+    let t = resp.trim();
+    t == "ok" || t.is_empty()
+}
+
+fn get_bin_name(exec: &[String]) -> Option<&str> {
+    let first = exec.first()?;
     for arg in exec {
-        let path = Path::new(arg);
-        if let Some(basename) = path.file_name().and_then(|s| s.to_str()) {
-            if basename == "env" || basename == "sh" || basename == "bash" || basename == "flatpak" {
-                continue;
-            }
-            if basename.starts_with('-') || basename.contains('=') {
-                continue;
-            }
-            return Some(basename.to_string());
+        let Some(base) = Path::new(arg).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(base, "env" | "sh" | "bash" | "flatpak")
+            || base.starts_with('-')
+            || base.contains('=')
+        {
+            continue;
         }
+        return Some(base);
     }
-    Path::new(&exec[0]).file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
-}
-
-pub fn find_matching_windows(entry: &DesktopEntry) -> Vec<String> {
-    let output = hyprctl_cmd()
-        .args(["clients", "-j"])
-        .output();
-    
-    let mut matching_addresses = Vec::new();
-    if let Ok(out) = output {
-        if out.status.success() {
-            if let Ok(json_str) = std::str::from_utf8(&out.stdout) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(arr) = value.as_array() {
-                        let wm_class = entry.startup_wm_class.as_deref().unwrap_or("").to_lowercase();
-                        let desktop_id = entry.filename.strip_suffix(".desktop")
-                            .unwrap_or(&entry.filename)
-                            .to_lowercase();
-                        
-                        let bin_name = get_bin_name(&entry.exec)
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        
-                        for client in arr {
-                            let class = client.get("class")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_lowercase();
-                            let initial_class = client.get("initialClass")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_lowercase();
-                            
-                            let clean_class = class.split('.').last().unwrap_or(&class).to_lowercase();
-                            let clean_initial_class = initial_class.split('.').last().unwrap_or(&initial_class).to_lowercase();
-                            
-                            let is_match = (!wm_class.is_empty() && (class == wm_class || initial_class == wm_class))
-                                || (class == desktop_id || initial_class == desktop_id)
-                                || (!bin_name.is_empty() && (class == bin_name || initial_class == bin_name || clean_class == bin_name || clean_initial_class == bin_name));
-                            
-                            if is_match {
-                                if let Some(addr) = client.get("address").and_then(|v| v.as_str()) {
-                                    matching_addresses.push(addr.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    matching_addresses
+    Path::new(first).file_name().and_then(|s| s.to_str())
 }
 
 fn is_terminal_app(entry: &DesktopEntry) -> bool {
     if entry.terminal {
         return true;
     }
-    let bin_name = get_bin_name(&entry.exec)
-        .unwrap_or_default()
-        .to_lowercase();
-    let common_terms = ["kitty", "alacritty", "wezterm", "foot", "ghostty", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"];
-    common_terms.contains(&bin_name.as_str())
+    get_bin_name(&entry.exec)
+        .map(|b| COMMON_TERMINALS.iter().any(|t| b.eq_ignore_ascii_case(t)))
+        .unwrap_or(false)
 }
 
-pub fn get_active_workspace() -> String {
-    let output = hyprctl_cmd()
-        .args(["activeworkspace", "-j"])
-        .output();
-    if let Ok(out) = output {
-        if out.status.success() {
-            if let Ok(json_str) = std::str::from_utf8(&out.stdout) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(id) = value.get("id").and_then(|v| v.as_i64()) {
-                        return id.to_string();
-                    }
-                    if let Some(name) = value.get("name").and_then(|v| v.as_str()) {
-                        return name.to_string();
-                    }
-                }
-            }
+fn is_window_open(entry: &DesktopEntry) -> bool {
+    let Some(val) = hypr_ipc_json("j/clients") else {
+        return false;
+    };
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+
+    let wm_class = entry.startup_wm_class.as_deref().unwrap_or("");
+    let desktop_id = entry
+        .filename
+        .strip_suffix(".desktop")
+        .unwrap_or(&entry.filename);
+    let bin_name = get_bin_name(&entry.exec).unwrap_or("");
+
+    let matches_token = |candidate: &str| {
+        let clean = candidate.rsplit('.').next().unwrap_or(candidate);
+        (!wm_class.is_empty()
+            && (candidate.eq_ignore_ascii_case(wm_class) || clean.eq_ignore_ascii_case(wm_class)))
+            || candidate.eq_ignore_ascii_case(desktop_id)
+            || clean.eq_ignore_ascii_case(desktop_id)
+            || (!bin_name.is_empty()
+                && (candidate.eq_ignore_ascii_case(bin_name)
+                    || clean.eq_ignore_ascii_case(bin_name)))
+    };
+
+    arr.iter().any(|client| {
+        if !client.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true) {
+            return false;
         }
-    }
-    
-    // Fallback: parse plain text output
-    let output = hyprctl_cmd()
-        .arg("activeworkspace")
-        .output();
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if line.starts_with("workspace ID") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() > 2 {
-                    return parts[2].to_string();
-                }
+        ["class", "initialClass"].iter().any(|field| {
+            client
+                .get(field)
+                .and_then(|v| v.as_str())
+                .is_some_and(matches_token)
+        })
+    })
+}
+
+/// Captures currently mapped Hyprland windows sorted by workspace for session snapshots.
+pub fn capture_open_clients() -> Vec<CapturedClient> {
+    let Some(val) = hypr_ipc_json("j/clients") else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+
+    let mut clients: Vec<CapturedClient> = arr
+        .iter()
+        .filter(|c| c.get("mapped").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter_map(|c| {
+            let class = c.get("class").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let initial = c
+                .get("initialClass")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if class.is_empty() && initial.is_empty() {
+                return None;
             }
-        }
-    }
-    "1".to_string() // Ultimate fallback
+            let ws_obj = c.get("workspace");
+            let workspace_id = ws_obj.and_then(|w| w.get("id")).and_then(|v| v.as_i64()).unwrap_or(0);
+            let workspace = ws_obj
+                .and_then(|w| w.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            Some(CapturedClient {
+                class: class.to_string(),
+                initial_class: initial.to_string(),
+                workspace,
+                workspace_id,
+            })
+        })
+        .collect();
+
+    clients.sort_by_key(|c| c.workspace_id);
+    clients
 }
 
 pub fn get_active_monitors() -> Vec<String> {
-    // Try to parse using hyprctl monitors -j
-    let output = hyprctl_cmd()
-        .args(["monitors", "-j"])
-        .output();
-    
-    if let Ok(out) = output {
-        if out.status.success() {
-            if let Ok(json_str) = std::str::from_utf8(&out.stdout) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(arr) = value.as_array() {
-                        return arr.iter()
-                            .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
-                            .collect();
-                    }
-                }
-            }
+    if let Some(val) = hypr_ipc_json("j/monitors") {
+        if let Some(arr) = val.as_array() {
+            return arr
+                .iter()
+                .filter(|m| !m.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false))
+                .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect();
         }
     }
-    
-    // Fallback: parse plain text output of hyprctl monitors
-    let output = hyprctl_cmd()
-        .arg("monitors")
-        .output();
-    
-    let mut monitors = Vec::new();
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if line.starts_with("Monitor ") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() > 1 {
-                    // Strip trailing colon or paren if any
-                    let name = parts[1].trim_end_matches(':').trim_end_matches('(');
-                    monitors.push(name.to_string());
-                }
-            }
-        }
-    }
-    monitors
+    Vec::new()
 }
 
 pub fn resolve_workspace(
@@ -307,63 +357,93 @@ pub fn resolve_workspace(
 ) -> Option<String> {
     if let Some(cond) = monitor_cond {
         // Syntax: "HDMI-A-1?3:1"
-        if let Some(q_pos) = cond.find('?') {
-            let monitor = cond[..q_pos].trim();
-            let remainder = &cond[q_pos + 1..];
-            if let Some(colon_pos) = remainder.find(':') {
-                let true_ws = remainder[..colon_pos].trim();
-                let false_ws = remainder[colon_pos + 1..].trim();
-                let is_connected = active_monitors.iter().any(|m| m == monitor);
-                let resolved = if is_connected { true_ws } else { false_ws };
-                return Some(resolved.to_string());
+        if let Some((monitor, rest)) = cond.split_once('?') {
+            if let Some((true_ws, false_ws)) = rest.split_once(':') {
+                let connected = active_monitors.iter().any(|m| m == monitor.trim());
+                let resolved = if connected { true_ws } else { false_ws };
+                return Some(resolved.trim().to_string());
             }
         }
     }
-    workspace.map(|w| w.to_string())
+    workspace.map(String::from)
 }
 
 pub fn get_terminal_emulator() -> Option<String> {
-    if let Ok(term) = std::env::var("TERMINAL") {
-        if !term.is_empty() {
-            return Some(term);
-        }
+    static TERMINAL: OnceLock<Option<String>> = OnceLock::new();
+    TERMINAL
+        .get_or_init(|| {
+            if let Ok(term) = std::env::var("TERMINAL") {
+                if !term.is_empty() {
+                    return Some(term);
+                }
+            }
+            COMMON_TERMINALS
+                .iter()
+                .find(|t| is_executable_in_path(t))
+                .map(|t| (*t).to_string())
+        })
+        .clone()
+}
+
+fn shell_quote_arg(arg: &str) -> String {
+    if arg.contains([' ', '"', '\'']) {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    } else {
+        arg.to_string()
     }
-    let common_terms = ["kitty", "alacritty", "wezterm", "foot", "ghostty", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"];
-    for term in &common_terms {
-        if Command::new("which")
-            .arg(term)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Some(term.to_string());
-        }
+}
+
+fn wrap_in_terminal(cmd: &str) -> String {
+    if let Some(term) = get_terminal_emulator() {
+        format!("{term} -e sh -c \"{}\"", cmd.replace('"', "\\\""))
+    } else {
+        cmd.to_string()
     }
-    None
 }
 
 pub fn launch_step(
     desktop: &str,
-    _workspace: Option<&str>,
+    workspace: Option<&str>,
     silent: Option<bool>,
-    _monitor_cond: Option<&str>,
+    monitor_cond: Option<&str>,
     terminal_opt: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let entry = if let Some(path) = find_desktop_file(desktop) {
-        match parse_desktop_file(&path) {
-            Some(e) => e,
-            None => {
-                return Err(format!("Failed to parse desktop file at: {:?}", path).into());
-            }
+    let monitors = monitor_cond.map(|_| get_active_monitors());
+    launch_step_with_monitors(
+        desktop,
+        workspace,
+        silent,
+        monitor_cond,
+        terminal_opt,
+        monitors.as_deref(),
+    )
+}
+
+fn launch_step_with_monitors(
+    desktop: &str,
+    workspace: Option<&str>,
+    silent: Option<bool>,
+    monitor_cond: Option<&str>,
+    terminal_opt: Option<bool>,
+    active_monitors: Option<&[String]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_ws = match (monitor_cond, active_monitors) {
+        (Some(cond), Some(monitors)) => resolve_workspace(workspace, Some(cond), monitors),
+        (Some(cond), None) => {
+            let monitors = get_active_monitors();
+            resolve_workspace(workspace, Some(cond), &monitors)
         }
+        (None, _) => workspace.map(String::from),
+    };
+
+    let entry = if let Some(path) = find_desktop_file(desktop) {
+        parse_desktop_file(&path)
+            .ok_or_else(|| format!("Failed to parse desktop file at: {}", path.display()))?
     } else {
-        let exec_args = parse_exec_line(desktop)
-            .unwrap_or_else(|| vec![desktop.to_string()]);
+        let exec_args = parse_exec_line(desktop).unwrap_or_else(|| vec![desktop.to_string()]);
         DesktopEntry {
             filename: desktop.to_string(),
-            file_path: std::path::PathBuf::new(),
+            file_path: PathBuf::new(),
             name: "Custom Command".to_string(),
             exec: exec_args,
             path: None,
@@ -373,74 +453,45 @@ pub fn launch_step(
         }
     };
 
-    let matching_windows = find_matching_windows(&entry);
-    let app_was_running = !matching_windows.is_empty();
-
-    if app_was_running {
-        if !is_terminal_app(&entry) {
-            println!("Application '{}' is already running. Skipping.", entry.name);
-            return Ok(());
-        }
-    }
-
     if entry.exec.is_empty() {
         return Err("Desktop file has an empty Exec command".into());
     }
 
-    let mut cmd_parts = Vec::new();
-    for arg in &entry.exec {
-        if arg.contains(' ') || arg.contains('"') || arg.contains('\'') {
-            let escaped = arg.replace('\'', "'\\''");
-            cmd_parts.push(format!("'{}'", escaped));
-        } else {
-            cmd_parts.push(arg.clone());
-        }
+    if !is_terminal_app(&entry) && is_window_open(&entry) {
+        log_info!("Application '{}' is already running. Skipping.", entry.name);
+        return Ok(());
     }
-    let command_parts_joined = cmd_parts.join(" ");
 
-    let full_exec_cmd = if let Some(ref work_dir) = entry.path {
-        let escaped_work_dir = work_dir.replace('\'', "'\\''");
-        format!("sh -c \"cd '{}' && exec {}\"", escaped_work_dir, command_parts_joined)
-    } else {
-        command_parts_joined
+    let joined_cmd = entry
+        .exec
+        .iter()
+        .map(|a| shell_quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let full_exec_cmd = match &entry.path {
+        Some(work_dir) => format!(
+            "sh -c \"cd '{}' && exec {}\"",
+            work_dir.replace('\'', "'\\''"),
+            joined_cmd
+        ),
+        None => joined_cmd,
     };
 
     let run_in_terminal = terminal_opt.unwrap_or(entry.terminal);
-
     let final_exec_cmd = if run_in_terminal {
-        if let Some(ref term) = get_terminal_emulator() {
-            let escaped_full_exec = full_exec_cmd.replace('"', "\\\"");
-            format!("{} -e sh -c \"{}\"", term, escaped_full_exec)
-        } else {
-            full_exec_cmd
-        }
+        log_info!("Launching {} in terminal...", entry.name);
+        wrap_in_terminal(&full_exec_cmd)
     } else {
+        log_info!("Launching {}...", entry.name);
         full_exec_cmd
     };
 
-    let escaped_lua_cmd = final_exec_cmd
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-
-
-    let hypr_cmd = if silent.unwrap_or(false) {
-        format!("hl.dsp.exec_cmd(\"[silent] {}\")", escaped_lua_cmd)
-    } else {
-        format!("hl.dsp.exec_cmd(\"{}\")", escaped_lua_cmd)
-    };
-
-    if run_in_terminal {
-        println!("Launching {} in terminal...", entry.name);
-    } else {
-        println!("Launching {}...", entry.name);
+    let lua = build_exec_lua(&final_exec_cmd, resolved_ws.as_deref(), silent.unwrap_or(false));
+    let resp = hypr_ipc(&format!("dispatch {lua}"))?;
+    if !ipc_succeeded(&resp) {
+        return Err(format!("Hyprland exec failed: {}", resp.trim()).into());
     }
-    println!("Debug: hyprctl dispatch {}", hypr_cmd);
-    let output = hyprctl_cmd()
-        .args(["dispatch", &hypr_cmd])
-        .output()?;
-    println!("Debug: hyprctl stdout: {}", String::from_utf8_lossy(&output.stdout));
-    println!("Debug: hyprctl stderr: {}", String::from_utf8_lossy(&output.stderr));
-
     Ok(())
 }
 
@@ -449,15 +500,8 @@ pub fn run_script_step(
     dir: Option<&str>,
     terminal_opt: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let run_in_terminal = terminal_opt.unwrap_or(false);
-
-    let final_cmd = if run_in_terminal {
-        if let Some(ref term) = get_terminal_emulator() {
-            let escaped = command.replace('"', "\\\"");
-            format!("{} -e sh -c \"{}\"", term, escaped)
-        } else {
-            command.to_string()
-        }
+    let final_cmd = if terminal_opt.unwrap_or(false) {
+        wrap_in_terminal(command)
     } else {
         command.to_string()
     };
@@ -467,49 +511,88 @@ pub fn run_script_step(
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.stdout(std::process::Stdio::null())
-       .stderr(std::process::Stdio::null())
-       .spawn()?;
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     Ok(())
-}
-
-pub fn wait_step(ms: u64) {
-    thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 pub fn notify_step(title: &str, body: &str) -> Result<(), Box<dyn std::error::Error>> {
     Command::new("notify-send")
         .arg(title)
         .arg(body)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()?;
     Ok(())
 }
 
 pub fn dispatch_step(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Dispatching Hyprland command: {}...", cmd);
-    hyprctl_cmd()
-        .args(["dispatch", cmd])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("Hyprland dispatch command is empty".into());
+    }
+
+    let lua = translate_to_lua_dispatch(trimmed);
+    log_info!("Dispatching Hyprland Lua: {lua}");
+    let req = if lua.starts_with("hl.dispatch(") {
+        format!("eval {lua}")
+    } else {
+        format!("dispatch {lua}")
+    };
+
+    let resp = hypr_ipc(&req)?;
+    if !ipc_succeeded(&resp) {
+        return Err(format!("Hyprland dispatch failed: {}", resp.trim()).into());
+    }
     Ok(())
 }
 
 pub fn is_on_battery() -> bool {
-    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if name.starts_with("BAT") {
-                    let status_path = path.join("status");
-                    if let Ok(mut file) = std::fs::File::open(status_path) {
-                        let mut contents = String::new();
-                        if file.read_to_string(&mut contents).is_ok() {
-                            if contents.trim().eq_ignore_ascii_case("discharging") {
-                                return true;
-                            }
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_bat = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("BAT"));
+        if !is_bat {
+            continue;
+        }
+        if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+            if status.trim().eq_ignore_ascii_case("discharging") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_process_running(name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let check_cmdline = name.len() > 15;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(comm) = std::fs::read_to_string(path.join("comm")) {
+            if comm.trim_end_matches('\n') == name {
+                return true;
+            }
+        }
+        if check_cmdline {
+            if let Ok(cmdline) = std::fs::read(path.join("cmdline")) {
+                if let Some(arg0) = cmdline.split(|&b| b == 0).next() {
+                    if let Ok(arg0_str) = std::str::from_utf8(arg0) {
+                        if Path::new(arg0_str).file_name().and_then(|s| s.to_str()) == Some(name) {
+                            return true;
                         }
                     }
                 }
@@ -519,85 +602,33 @@ pub fn is_on_battery() -> bool {
     false
 }
 
-pub fn is_process_running(name: &str) -> bool {
-    let status = Command::new("pgrep")
-        .arg("-x")
-        .arg(name)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    status.map(|s| s.success()).unwrap_or(false)
-}
-
-pub fn get_local_time() -> Option<(u32, u32)> {
-    let output = Command::new("date")
-        .arg("+%H:%M")
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let parts: Vec<&str> = text.trim().split(':').collect();
-        if parts.len() == 2 {
-            let h = parts[0].parse::<u32>().ok()?;
-            let m = parts[1].parse::<u32>().ok()?;
-            return Some((h, m));
-        }
+fn get_local_minutes() -> Option<u32> {
+    let output = Command::new("date").arg("+%H:%M").output().ok()?;
+    if !output.status.success() {
+        return None;
     }
-    None
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    crate::config::parse_hhmm(text)
 }
 
 pub fn evaluate_time_condition(time_cond: &str) -> bool {
-    let (curr_h, curr_m) = match get_local_time() {
-        Some(t) => t,
-        None => return true, // Fallback if query fails
+    let Some(curr_mins) = get_local_minutes() else {
+        return true;
     };
-    let curr_mins = curr_h * 60 + curr_m;
-    
-    let parse_time = |t_str: &str| -> Option<u32> {
-        let parts: Vec<&str> = t_str.trim().split(':').collect();
-        if parts.len() == 2 {
-            let h = parts[0].parse::<u32>().ok()?;
-            let m = parts[1].parse::<u32>().ok()?;
-            if h < 24 && m < 60 {
-                return Some(h * 60 + m);
-            }
+    match parse_time_condition(time_cond) {
+        Some(TimeCondition::After(t)) => curr_mins >= t,
+        Some(TimeCondition::Before(t)) => curr_mins <= t,
+        Some(TimeCondition::Between(start, end)) if start <= end => {
+            curr_mins >= start && curr_mins <= end
         }
-        None
-    };
-
-    let cond = time_cond.trim();
-    if cond.starts_with("after ") {
-        let t_str = &cond[6..];
-        if let Some(target_mins) = parse_time(t_str) {
-            return curr_mins >= target_mins;
-        }
-    } else if cond.starts_with("before ") {
-        let t_str = &cond[7..];
-        if let Some(target_mins) = parse_time(t_str) {
-            return curr_mins <= target_mins;
-        }
-    } else if cond.starts_with("between ") {
-        let range_str = &cond[8..];
-        let range_parts: Vec<&str> = range_str.split('-').collect();
-        if range_parts.len() == 2 {
-            if let (Some(start_mins), Some(end_mins)) = (parse_time(range_parts[0]), parse_time(range_parts[1])) {
-                if start_mins <= end_mins {
-                    return curr_mins >= start_mins && curr_mins <= end_mins;
-                } else {
-                    // Overnight range (e.g., between 22:00-06:00)
-                    return curr_mins >= start_mins || curr_mins <= end_mins;
-                }
-            }
-        }
+        Some(TimeCondition::Between(start, end)) => curr_mins >= start || curr_mins <= end,
+        None => true,
     }
-    
-    true // Malformed range executes by default
 }
 
 pub fn evaluate_step_condition(cond: &StepCondition) -> bool {
     if let Some(on_battery) = cond.if_battery {
-        let is_bat = is_on_battery();
-        if is_bat != on_battery {
+        if is_on_battery() != on_battery {
             return false;
         }
     }
@@ -617,37 +648,58 @@ pub fn evaluate_step_condition(cond: &StepCondition) -> bool {
 pub fn execute_step(step: &WorkflowStep) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref cond) = step.condition {
         if !evaluate_step_condition(cond) {
-            println!("Skipping step (condition not met).");
+            log_info!("Skipping step (condition not met).");
             return Ok(());
         }
     }
-
-    execute_step_unchecked(step)
+    execute_step_unchecked(step, None)
 }
 
-fn execute_step_unchecked(step: &WorkflowStep) -> Result<(), Box<dyn std::error::Error>> {
+fn execute_step_unchecked(
+    step: &WorkflowStep,
+    active_monitors: Option<&[String]>,
+) -> Result<(), Box<dyn std::error::Error>> {
     match &step.step_type {
-        StepType::Launch { desktop, workspace, silent, monitor_cond, terminal, .. } => {
-            launch_step(desktop, workspace.as_deref(), *silent, monitor_cond.as_deref(), *terminal)
-        }
-        StepType::RunScript { command, dir, terminal } => {
-            println!("Running custom command...");
+        StepType::Launch {
+            desktop,
+            workspace,
+            silent,
+            monitor_cond,
+            terminal,
+            ..
+        } => launch_step_with_monitors(
+            desktop,
+            workspace.as_deref(),
+            *silent,
+            monitor_cond.as_deref(),
+            *terminal,
+            active_monitors,
+        ),
+        StepType::RunScript {
+            command,
+            dir,
+            terminal,
+        } => {
+            log_info!("Running custom command...");
             run_script_step(command, dir.as_deref(), *terminal)
         }
         StepType::Wait { ms } => {
-            println!("Waiting {}ms...", ms);
-            wait_step(*ms);
+            log_info!("Waiting {ms}ms...");
+            thread::sleep(Duration::from_millis(*ms));
             Ok(())
         }
         StepType::WaitForWindow { class, timeout_ms } => wait_for_window(class, *timeout_ms),
         StepType::Notify { title, body } => {
-            println!("Sending notification: \"{}\"...", title);
+            log_info!("Sending notification: \"{title}\"...");
             notify_step(title, body)
         }
-        StepType::Dispatch { command } => {
-            dispatch_step(command)
-        }
+        StepType::Dispatch { command } => dispatch_step(command),
     }
+}
+
+fn class_matches(candidate: &str, expected: &str) -> bool {
+    let clean = candidate.rsplit('.').next().unwrap_or(candidate);
+    candidate.eq_ignore_ascii_case(expected) || clean.eq_ignore_ascii_case(expected)
 }
 
 fn wait_for_window(class: &str, timeout_ms: u64) -> Result<(), Box<dyn std::error::Error>> {
@@ -656,80 +708,84 @@ fn wait_for_window(class: &str, timeout_ms: u64) -> Result<(), Box<dyn std::erro
         return Err("Window class cannot be empty".into());
     }
 
-    println!("Waiting for window class '{}' (timeout {}ms)...", expected, timeout_ms);
-    let timeout = std::time::Duration::from_millis(timeout_ms);
-    let started = std::time::Instant::now();
+    log_info!("Waiting for window class '{expected}' (timeout {timeout_ms}ms)...");
+    let timeout = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
 
-    // Fast check: is the window already present?
     let check_existing = || -> bool {
-        if let Ok(output) = hyprctl_cmd().args(["clients", "-j"]).output() {
-            if output.status.success() {
-                if let Ok(clients) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                    if let Some(arr) = clients.as_array() {
-                        return arr.iter().any(|client| {
-                            ["class", "initialClass"].iter().any(|field| {
-                                client.get(field)
-                                    .and_then(serde_json::Value::as_str)
-                                    .map_or(false, |value| value.eq_ignore_ascii_case(expected))
-                            })
-                        });
-                    }
+        let Some(val) = hypr_ipc_json("j/clients") else {
+            return false;
+        };
+        val.as_array().is_some_and(|arr| {
+            arr.iter().any(|client| {
+                if !client.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    return false;
                 }
-            }
-        }
-        false
+                ["class", "initialClass"].iter().any(|field| {
+                    client
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| class_matches(v, expected))
+                })
+            })
+        })
     };
 
     if check_existing() {
         return Ok(());
     }
 
-    // Event-driven path: listen on Socket2
     if let Some(sock_path) = get_socket2_path() {
         if let Ok(stream) = UnixStream::connect(&sock_path) {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
 
             while started.elapsed() < timeout {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) => break, // EOF
+                    Ok(0) => break,
                     Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("openwindow>>") {
-                            let payload = &trimmed["openwindow>>".len()..];
-                            let parts: Vec<&str> = payload.split(',').collect();
-                            if parts.len() >= 3 {
-                                let window_class = parts[2];
-                                if window_class.eq_ignore_ascii_case(expected) {
+                        if let Some(payload) = line.trim().strip_prefix("openwindow>>") {
+                            if let Some(win_class) = payload.split(',').nth(2) {
+                                if class_matches(win_class, expected) {
                                     return Ok(());
                                 }
                             }
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
                         continue;
                     }
-                    Err(_) => break, // Fallback
+                    Err(_) => break,
                 }
             }
             if started.elapsed() >= timeout {
-                return Err(format!("Timed out waiting for window class '{}' after {}ms", expected, timeout_ms).into());
+                return Err(format!(
+                    "Timed out waiting for window class '{expected}' after {timeout_ms}ms"
+                )
+                .into());
             }
         }
     }
 
-    // Fallback polling loop
     loop {
         if check_existing() {
             return Ok(());
         }
         let elapsed = started.elapsed();
         if elapsed >= timeout {
-            return Err(format!("Timed out waiting for window class '{}' after {}ms", expected, timeout_ms).into());
+            return Err(format!(
+                "Timed out waiting for window class '{expected}' after {timeout_ms}ms"
+            )
+            .into());
         }
-        thread::sleep(std::time::Duration::from_millis(150).min(timeout.saturating_sub(elapsed)));
+        thread::sleep(Duration::from_millis(150).min(timeout.saturating_sub(elapsed)));
     }
 }
 
@@ -759,21 +815,30 @@ pub enum StepRunState {
     Failed(String),
 }
 
-pub fn get_launch_status() -> &'static std::sync::Mutex<Option<LaunchStatus>> {
-    static STATUS: std::sync::OnceLock<std::sync::Mutex<Option<LaunchStatus>>> = std::sync::OnceLock::new();
-    STATUS.get_or_init(|| std::sync::Mutex::new(None))
+pub fn get_launch_status() -> &'static Mutex<Option<LaunchStatus>> {
+    static STATUS: OnceLock<Mutex<Option<LaunchStatus>>> = OnceLock::new();
+    STATUS.get_or_init(|| Mutex::new(None))
 }
 
 pub fn is_workflow_running() -> bool {
     get_launch_status()
         .lock()
         .ok()
-        .and_then(|status| status.as_ref().map(|s| s.run_state == WorkflowRunState::Running))
+        .and_then(|status| {
+            status
+                .as_ref()
+                .map(|s| s.run_state == WorkflowRunState::Running)
+        })
         .unwrap_or(false)
 }
 
-pub fn launch_workflow(workflow_name: &str, steps: &[WorkflowStep]) -> Result<(), Box<dyn std::error::Error>> {
-    launch_workflow_with_policy(workflow_name, steps, FailurePolicy::Continue)
+fn update_status(f: impl FnOnce(&mut LaunchStatus)) {
+    if let Ok(mut guard) = get_launch_status().lock() {
+        if let Some(status) = guard.as_mut() {
+            f(status);
+            bump_status_version();
+        }
+    }
 }
 
 pub fn launch_workflow_with_policy(
@@ -789,7 +854,7 @@ pub fn launch_workflow_with_policy(
             .map_err(|_| "Workflow status lock is unavailable")?;
         if status
             .as_ref()
-            .map_or(false, |s| s.run_state == WorkflowRunState::Running)
+            .is_some_and(|s| s.run_state == WorkflowRunState::Running)
         {
             return Err("A workflow is already running".into());
         }
@@ -801,24 +866,30 @@ pub fn launch_workflow_with_policy(
             run_state: WorkflowRunState::Running,
             step_states: vec![StepRunState::Pending; total],
         });
+        bump_status_version();
     }
+
+    let cached_monitors: Option<Vec<String>> = steps
+        .iter()
+        .any(|s| matches!(&s.step_type, StepType::Launch { monitor_cond: Some(_), .. }))
+        .then(get_active_monitors);
+    let monitors_ref = cached_monitors.as_deref();
 
     let mut had_errors = false;
     let mut idx = 0;
     while idx < steps.len() {
-        let step = &steps[idx];
         let is_parallel_launch = matches!(
-            &step.step_type,
+            &steps[idx].step_type,
             StepType::Launch { parallel: true, .. }
         );
         let end = if is_parallel_launch {
-            let mut end = idx + 1;
-            while end < steps.len()
-                && matches!(&steps[end].step_type, StepType::Launch { parallel: true, .. })
+            let mut e = idx + 1;
+            while e < steps.len()
+                && matches!(&steps[e].step_type, StepType::Launch { parallel: true, .. })
             {
-                end += 1;
+                e += 1;
             }
-            end
+            e
         } else {
             idx + 1
         };
@@ -827,17 +898,25 @@ pub fn launch_workflow_with_policy(
         let mut runnable = Vec::new();
         for (offset, grouped_step) in group.iter().enumerate() {
             let step_idx = idx + offset;
-            let condition_met = grouped_step.condition.as_ref().map(evaluate_step_condition).unwrap_or(true);
-            if let Ok(mut status) = get_launch_status().lock() {
-                if let Some(status) = status.as_mut() {
-                    status.current_step = step_idx + 1;
-                    status.step_description = match &grouped_step.step_type {
-                        StepType::Launch { desktop, .. } if group.len() > 1 => format!("Launching {} (parallel group)", desktop),
-                        _ => desc_for_step(grouped_step),
-                    };
-                    status.step_states[step_idx] = if condition_met { StepRunState::Running } else { StepRunState::Skipped };
-                }
-            }
+            let condition_met = grouped_step
+                .condition
+                .as_ref()
+                .map(evaluate_step_condition)
+                .unwrap_or(true);
+            update_status(|s| {
+                s.current_step = step_idx + 1;
+                s.step_description = match &grouped_step.step_type {
+                    StepType::Launch { desktop, .. } if group.len() > 1 => {
+                        format!("Launching {desktop} (parallel group)")
+                    }
+                    _ => desc_for_step(grouped_step),
+                };
+                s.step_states[step_idx] = if condition_met {
+                    StepRunState::Running
+                } else {
+                    StepRunState::Skipped
+                };
+            });
             if condition_met {
                 runnable.push((step_idx, grouped_step));
             }
@@ -845,86 +924,96 @@ pub fn launch_workflow_with_policy(
 
         if is_parallel_launch && runnable.len() > 1 {
             let results = thread::scope(|scope| {
-                let handles: Vec<_> = runnable.iter().map(|(step_idx, grouped_step)| {
-                    let step_idx = *step_idx;
-                    let grouped_step = *grouped_step;
-                    (step_idx, scope.spawn(move || execute_step_unchecked(grouped_step).map_err(|error| error.to_string())))
-                }).collect();
-                handles.into_iter().map(|(step_idx, handle)| {
-                    let result = handle.join().unwrap_or_else(|_| Err("Step thread panicked".to_string()));
-                    (step_idx, result)
-                }).collect::<Vec<_>>()
+                let handles: Vec<_> = runnable
+                    .iter()
+                    .map(|&(step_idx, grouped_step)| {
+                        let handle = scope.spawn(move || {
+                            execute_step_unchecked(grouped_step, monitors_ref)
+                                .map_err(|e| e.to_string())
+                        });
+                        (step_idx, handle)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(step_idx, h)| {
+                        let res = h
+                            .join()
+                            .unwrap_or_else(|_| Err("Step thread panicked".to_string()));
+                        (step_idx, res)
+                    })
+                    .collect::<Vec<_>>()
             });
             for (step_idx, result) in results {
                 match result {
                     Ok(()) => set_step_state(step_idx, StepRunState::Succeeded),
                     Err(error) => {
                         had_errors = true;
-                        eprintln!("Error executing workflow step: {}", error);
+                        log_err!("Error executing workflow step: {error}");
                         set_step_state(step_idx, StepRunState::Failed(error));
                     }
                 }
             }
-        } else if let Some((step_idx, grouped_step)) = runnable.first() {
-            match execute_step_unchecked(grouped_step) {
-                Ok(()) => set_step_state(*step_idx, StepRunState::Succeeded),
+        } else if let Some(&(step_idx, grouped_step)) = runnable.first() {
+            match execute_step_unchecked(grouped_step, monitors_ref) {
+                Ok(()) => set_step_state(step_idx, StepRunState::Succeeded),
                 Err(error) => {
                     had_errors = true;
-                    eprintln!("Error executing workflow step: {}", error);
-                    set_step_state(*step_idx, StepRunState::Failed(error.to_string()));
+                    log_err!("Error executing workflow step: {error}");
+                    set_step_state(step_idx, StepRunState::Failed(error.to_string()));
                 }
             }
         }
 
         idx = end;
         if had_errors && on_error == FailurePolicy::Stop {
-            if let Ok(mut status) = get_launch_status().lock() {
-                if let Some(status) = status.as_mut() {
-                    for state in status.step_states.iter_mut().skip(idx) {
-                        *state = StepRunState::Skipped;
-                    }
+            update_status(|s| {
+                for state in s.step_states.iter_mut().skip(idx) {
+                    *state = StepRunState::Skipped;
                 }
-            }
+            });
             break;
         }
     }
 
-    if let Ok(mut status) = get_launch_status().lock() {
-        if let Some(status) = status.as_mut() {
-            status.current_step = total;
-            status.step_description = if had_errors {
-                "Workflow finished with errors".to_string()
-            } else {
-                "Workflow finished successfully".to_string()
-            };
-            status.run_state = if had_errors {
-                WorkflowRunState::CompletedWithErrors
-            } else {
-                WorkflowRunState::Completed
-            };
-        }
-    }
+    update_status(|s| {
+        s.current_step = total;
+        s.step_description = if had_errors {
+            "Workflow finished with errors".to_string()
+        } else {
+            "Workflow finished successfully".to_string()
+        };
+        s.run_state = if had_errors {
+            WorkflowRunState::CompletedWithErrors
+        } else {
+            WorkflowRunState::Completed
+        };
+    });
+
     Ok(())
 }
 
 fn desc_for_step(step: &WorkflowStep) -> String {
     match &step.step_type {
-        StepType::Launch { desktop, .. } => format!("Launching {}", desktop),
-        StepType::RunScript { command, .. } => format!("Running script: {}", command.chars().take(30).collect::<String>()),
-        StepType::Wait { ms } => format!("Waiting {}ms", ms),
-        StepType::WaitForWindow { class, .. } => format!("Waiting for window: {}", class),
-        StepType::Notify { title, .. } => format!("Notification: {}", title),
-        StepType::Dispatch { command } => format!("Dispatch: {}", command.chars().take(30).collect::<String>()),
+        StepType::Launch { desktop, .. } => format!("Launching {desktop}"),
+        StepType::RunScript { command, .. } => format!(
+            "Running script: {}",
+            command.chars().take(30).collect::<String>()
+        ),
+        StepType::Wait { ms } => format!("Waiting {ms}ms"),
+        StepType::WaitForWindow { class, .. } => format!("Waiting for window: {class}"),
+        StepType::Notify { title, .. } => format!("Notification: {title}"),
+        StepType::Dispatch { command } => {
+            format!("Dispatch: {}", command.chars().take(30).collect::<String>())
+        }
     }
 }
 
 fn set_step_state(index: usize, state: StepRunState) {
-    if let Ok(mut status) = get_launch_status().lock() {
-        if let Some(status) = status.as_mut() {
-            status.current_step = index + 1;
-            status.step_states[index] = state;
-        }
-    }
+    update_status(|s| {
+        s.current_step = index + 1;
+        s.step_states[index] = state;
+    });
 }
 
 #[cfg(test)]
@@ -934,29 +1023,66 @@ mod tests {
     #[test]
     fn test_resolve_workspace() {
         let active = vec!["HDMI-A-1".to_string(), "eDP-1".to_string()];
-        
-        // Match when monitor connected
+
         assert_eq!(
             resolve_workspace(Some("1"), Some("HDMI-A-1?3:1"), &active),
             Some("3".to_string())
         );
-        
-        // Match fallback when monitor not connected
         assert_eq!(
             resolve_workspace(Some("1"), Some("DP-1?3:1"), &active),
             Some("1".to_string())
         );
-        
-        // Fall back to workspace when no condition is provided
         assert_eq!(
             resolve_workspace(Some("5"), None, &active),
             Some("5".to_string())
         );
-        
-        // Handle no workspace and no condition
+        assert_eq!(resolve_workspace(None, None, &active), None);
+    }
+
+    #[test]
+    fn test_build_exec_lua_rules() {
         assert_eq!(
-            resolve_workspace(None, None, &active),
-            None
+            build_exec_lua("firefox", Some("2"), true),
+            r#"hl.dsp.exec_cmd("firefox", { workspace = "2 silent", no_initial_focus = true })"#
         );
+        assert_eq!(
+            build_exec_lua("kitty", Some("1"), false),
+            r#"hl.dsp.exec_cmd("kitty", { workspace = "1" })"#
+        );
+        assert_eq!(
+            build_exec_lua("wechat", None, true),
+            r#"hl.dsp.exec_cmd("wechat", { no_initial_focus = true })"#
+        );
+        assert_eq!(
+            build_exec_lua("wechat", None, false),
+            r#"hl.dsp.exec_cmd("wechat")"#
+        );
+    }
+
+    #[test]
+    fn test_translate_to_lua_dispatch() {
+        assert_eq!(
+            translate_to_lua_dispatch("workspace 2"),
+            r#"hl.dsp.focus({ workspace = "2" })"#
+        );
+        assert_eq!(
+            translate_to_lua_dispatch("killactive"),
+            "hl.dsp.window.close()"
+        );
+        assert_eq!(
+            translate_to_lua_dispatch("movetoworkspacesilent 4"),
+            r#"hl.dsp.window.move({ workspace = "4", silent = true })"#
+        );
+        assert_eq!(
+            translate_to_lua_dispatch(r#"hl.dsp.focus({ workspace = "3" })"#),
+            r#"hl.dsp.focus({ workspace = "3" })"#
+        );
+    }
+
+    #[test]
+    fn test_class_matches_reverse_dns() {
+        assert!(class_matches("app.liten.Gram", "Gram"));
+        assert!(class_matches("app.liten.Gram", "app.liten.gram"));
+        assert!(!class_matches("firefox", "kitty"));
     }
 }

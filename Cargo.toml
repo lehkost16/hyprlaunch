@@ -12,12 +12,14 @@ keywords = [ "hyprland", "profile", "launcher", "tui" ]
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-ratatui = "0.30"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
-
-[dev-dependencies]
-tempfile = "3.27"
 
 [[bin]]
 name = "hyprlaunch"
-path = "src/main.rs" 
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
